@@ -20,9 +20,9 @@ import string
 import subprocess
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict
 from json.decoder import JSONDecodeError
-from typing import Any, Concatenate, cast
+from typing import Any, Concatenate, cast, final
 
 import socketio
 from aiohttp import web
@@ -33,6 +33,7 @@ from syng import SYNG_PROTOCOL_VERSION, SYNG_VERSION, __version__, jsonencoder
 from syng.entry import Entry
 from syng.log import logger
 from syng.result import Result
+from syng.room import Room, RoomConfig
 from syng.song_queue import Queue
 
 DEFAULT_CONFIG = {
@@ -44,8 +45,8 @@ DEFAULT_CONFIG = {
 }
 
 
-def with_state[T, **P](
-    handler: Callable[Concatenate[Server, State, str, P], Awaitable[T]],
+def with_room[T, **P](
+    handler: Callable[Concatenate[Server, Room, str, P], Awaitable[T]],
 ) -> Callable[Concatenate[Server, str, P], Awaitable[T]]:
     """Inject the state in the call of a handler function.
 
@@ -61,9 +62,9 @@ def with_state[T, **P](
 
     async def wrapper(self: Server, sid: str, /, *args: P.args, **kwargs: P.kwargs) -> T:
         async with self.sio.session(sid) as session:
-            room = session["room"]
-        state = self.clients[room]
-        return await handler(self, state, sid, *args, **kwargs)
+            room_code: str = session["room"]
+        room = self.rooms[room_code]
+        return await handler(self, room, sid, *args, **kwargs)
 
     return wrapper
 
@@ -86,7 +87,7 @@ def admin[T, **P](
     async def wrapper(self: Server, sid: str, /, *args: P.args, **kwargs: P.kwargs) -> Any:
         async with self.sio.session(sid) as session:
             room = session["room"]
-            if room not in self.clients or not await self.is_admin(self.clients[room], sid):
+            if room not in self.rooms or not await self.is_admin(self.rooms[room], sid):
                 await self.sio.emit("err", {"type": "NO_ADMIN"}, sid)
                 return
         return await handler(self, sid, *args, **kwargs)
@@ -112,7 +113,7 @@ def playback[T, **P](
     async def wrapper(self: Server, sid: str, /, *args: Any, **kwargs: Any) -> Any:
         async with self.sio.session(sid) as session:
             room = session["room"]
-        state = self.clients[room]
+        state = self.rooms[room]
         if sid != state.sid:
             return
         return await handler(self, sid, *args, **kwargs)
@@ -120,72 +121,73 @@ def playback[T, **P](
     return wrapper
 
 
-@dataclass
-class Client:
-    """Client object, containing the information the server needs to know about the client.
+# @dataclass
+# class Client:
+#    """Client object, containing the information the server needs to know about the client.
+#
+#    In case a new playback client connects to a room, these values can be
+#    overwritten.
+#
+#    Attributes:
+#        sources: A dictionary mapping the name of the used sources to their
+#            instances.
+#        sources_prio: A list defining the order of the search results.
+#        config: Various configuration options for the client:
+#            * `secret` (`str`): The secret for the room. Used to log in as an admin on the
+#                webclient or reconnect a playbackclient
+#            * `preview_duration` (`Optional[int]`): The duration in seconds the
+#                playback client shows a preview for the next song. This is accounted for
+#                in the calculation of the ETA for songs later in the queue.
+#            * `last_song` (`Optional[float]`): A timestamp, defining the end of the queue.
+#            * `waiting_room_policy` (Optional[str]): One of:
+#                - `forced`, if a performer is already in the queue, they are put in the
+#                        waiting room.
+#                - `optional`, if a performer is already in the queue, they have the option
+#                            to be put in the waiting room.
+#                - `None`, performers are always added to the queue.
+#            * `max_songs_per_person`, defines the maximum songs a performer can have in the
+#                queue at any given time. If None, this feature is deactivated.
+#            * `allow_collab_mode` (`bool`): True if users can tag their entries with
+#                collaboration requests.
+#
+#    """
+#
+#    config: dict[str, Any]
+#
+#
+# @dataclass
+# class State:
+#    """Representation of the state of a room/session.
+#
+#    Attributes:
+#        queue: A queue of :py:class:`syng.entry.Entry` objects. New songs
+#            are appended to this, and if a playback client requests a song, it is
+#            taken from the top.
+#        waiting_room: Contains the Entries, that are hold back, until a
+#            specific song is finished.
+#        recent: A list of already played songs in order.
+#        sid: The socket.io session id of the (unique) playback client. Once
+#            a new playback client connects to a room (with the correct secret),
+#            this will be swapped with the new sid.
+#        client: The config for the playback client
+#        last_seen: Timestamp of the last connected client. Used to determine
+#            if a room is still in use.
+#        locked: If the queue is currently locked.
+#        playing: Indicates, if the Playback client is currently playing
+#
+#    """
+#
+#    queue: Queue
+#    waiting_room: list[Entry]
+#    recent: list[Entry]
+#    sid: str
+#    client: Client
+#    last_seen: datetime.datetime = field(init=False, default_factory=datetime.datetime.now)
+#    locked: bool
+#    playing: bool
 
-    In case a new playback client connects to a room, these values can be
-    overwritten.
 
-    Attributes:
-        sources: A dictionary mapping the name of the used sources to their
-            instances.
-        sources_prio: A list defining the order of the search results.
-        config: Various configuration options for the client:
-            * `secret` (`str`): The secret for the room. Used to log in as an admin on the
-                webclient or reconnect a playbackclient
-            * `preview_duration` (`Optional[int]`): The duration in seconds the
-                playback client shows a preview for the next song. This is accounted for
-                in the calculation of the ETA for songs later in the queue.
-            * `last_song` (`Optional[float]`): A timestamp, defining the end of the queue.
-            * `waiting_room_policy` (Optional[str]): One of:
-                - `forced`, if a performer is already in the queue, they are put in the
-                        waiting room.
-                - `optional`, if a performer is already in the queue, they have the option
-                            to be put in the waiting room.
-                - `None`, performers are always added to the queue.
-            * `max_songs_per_person`, defines the maximum songs a performer can have in the
-                queue at any given time. If None, this feature is deactivated.
-            * `allow_collab_mode` (`bool`): True if users can tag their entries with
-                collaboration requests.
-
-    """
-
-    config: dict[str, Any]
-
-
-@dataclass
-class State:
-    """Representation of the state of a room/session.
-
-    Attributes:
-        queue: A queue of :py:class:`syng.entry.Entry` objects. New songs
-            are appended to this, and if a playback client requests a song, it is
-            taken from the top.
-        waiting_room: Contains the Entries, that are hold back, until a
-            specific song is finished.
-        recent: A list of already played songs in order.
-        sid: The socket.io session id of the (unique) playback client. Once
-            a new playback client connects to a room (with the correct secret),
-            this will be swapped with the new sid.
-        client: The config for the playback client
-        last_seen: Timestamp of the last connected client. Used to determine
-            if a room is still in use.
-        locked: If the queue is currently locked.
-        playing: Indicates, if the Playback client is currently playing
-
-    """
-
-    queue: Queue
-    waiting_room: list[Entry]
-    recent: list[Entry]
-    sid: str
-    client: Client
-    last_seen: datetime.datetime = field(init=False, default_factory=datetime.datetime.now)
-    locked: bool
-    playing: bool
-
-
+@final
 class Server:
     """Server class, handling the rooms, their queues and connections."""
 
@@ -207,7 +209,8 @@ class Server:
 
         self.admin_app = web.Application()
         self.admin_runner = web.AppRunner(self.admin_app)
-        self.clients: dict[str, State] = {}
+
+        self.rooms: dict[str, Room] = {}
         self.sio.attach(self.app)
         self.register_handlers()
 
@@ -267,18 +270,18 @@ class Server:
         self.sio.on("media-control", self.handle_media_control)
         self.sio.on("set-playing", self.handle_set_playing)
 
-    async def is_admin(self, state: State, sid: str) -> bool:
+    async def is_admin(self, room: Room, sid: str) -> bool:
         """Check if a given sid is an admin in a room.
 
         Args:
-            state: The room to check
+            room: The room to check.
             sid: The session id to check
 
         Returns:
             True if the sid is an admin in the room, False otherwise
 
         """
-        if state.sid == sid:
+        if room.sid == sid:
             return True
         async with self.sio.session(sid) as session:
             return "admin" in session and session["admin"]
@@ -337,32 +340,32 @@ class Server:
         return connections
 
     async def get_clients(self, room: str) -> list[dict[str, Any]]:
-        """Get the number of clients in a room.
+        """Get all clients in a room.
 
         Args:
             room: The room to get the number of clients for
 
         Returns:
-            The number of clients in the room
+            A list of dicts with keys "sid", "type" and "admin", representing all clients in a room
 
         """
-        clients = []
+        clients: list[dict[str, Any]] = []
         for sid, _client_id in self.sio.manager.get_participants("/", room):
             client: dict[str, Any] = {}
             client["sid"] = sid
-            if sid == self.clients[room].sid:
+            if sid == self.rooms[room].sid:
                 client["type"] = "playback"
             else:
                 client["type"] = "web"
-            client["admin"] = await self.is_admin(self.clients[room], sid)
+            client["admin"] = await self.is_admin(self.rooms[room], sid)
             clients.append(client)
         return clients
 
-    async def admin_handler(self, request: web.Request) -> web.Response:
+    async def admin_handler(self, _request: web.Request) -> web.Response:
         """Handle requests to the internal admin endpoint for the server.
 
         Args:
-            request: Unused
+            _request: Unused
 
         Returns:
             A JSON-String with metadata of the currently connected clients and existing rooms.
@@ -370,14 +373,14 @@ class Server:
         """
         rooms = [
             {
-                "room": room,
-                "sid": state.sid,
-                "last_seen": state.last_seen.isoformat(),
-                "queue": state.queue.to_list(),
-                "waiting_room": state.waiting_room,
-                "clients": await self.get_clients(room),
+                "room": room_code,
+                "sid": room.sid,
+                "last_seen": room.last_seen.isoformat(),
+                "queue": room.queue.to_list(),
+                "waiting_room": room.waiting_room,
+                "clients": await self.get_clients(room_code),
             }
-            for room, state in self.clients.items()
+            for room_code, room in self.rooms.items()
         ]
         info_dict = {
             "version": __version__,
@@ -389,38 +392,30 @@ class Server:
         }
         return web.json_response(info_dict, dumps=jsonencoder.dumps)
 
-    async def broadcast_state(
-        self, state: State, /, sid: str | None = None, room: str | None = None
-    ) -> None:
+    async def broadcast_state(self, room: Room) -> None:
         """Send the state of a room to all participants in a room.
 
-        If a ``room`` is provided, use that room, otherwise use the room associated with the
-        playback client ``sid``. If this also is not provided, get the room from the ``state``.
-
         Args:
-            state: The state to broadcast
-            sid: Session ID of a playback client or ``None``
-            room: The room to broadcast in, or ``None``
+            room: The room to broadcast in
 
         """
-        if room is None:
-            sid = state.sid if sid is None else sid
-            async with self.sio.session(sid) as session:
-                room = cast(str, session["room"])
-        await self.send_state(state, room)
+        async with self.sio.session(room.sid) as session:
+            room_code = cast(str, session["room"])
 
-    async def log_to_playback(self, state: State, msg: str, level: str = "info") -> None:
+        await self.send_state(room, room_code)
+
+    async def log_to_playback(self, room: Room, msg: str, level: str = "info") -> None:
         """Log a message to the playback client.
 
         This is used to inform the playback client of errors or other messages.
 
         Args:
-            state: The state of the room
+            room: The room
             msg: The message to send
             level: loglevel
 
         """
-        await self.sio.emit("msg", {"msg": msg, "type": level}, room=state.sid)
+        await self.sio.emit("msg", {"msg": msg, "type": level}, room=room.sid)
 
     async def send_message(self, msg: str, sid: str) -> None:
         """Send a message to some client.
@@ -432,7 +427,7 @@ class Server:
         """
         await self.sio.emit("msg", {"msg": msg}, room=sid)
 
-    async def send_state(self, state: State, sid: str) -> None:
+    async def send_state(self, room: Room, sid: str) -> None:
         """Send the current state (queue and recent-list) to sid.
 
         This sends a "state" message. This can be received either by the playback
@@ -442,42 +437,44 @@ class Server:
         :py:func:`syng.client.handle_state` function.
 
         Args:
-            state: The state to send
+            room: The room of the state to send
             sid: The recepient of the "state" message
 
         """
-        safe_config = {k: v for k, v in state.client.config.items() if k not in ["secret", "key"]}
+        safe_config = {
+            k: v for k, v in asdict(room.room_config).items() if k not in ["secret", "key"]
+        }
 
         await self.sio.emit(
             "state",
             {
-                "queue": state.queue,
-                "recent": state.recent,
-                "waiting_room": state.waiting_room,
+                "queue": room.queue,
+                "recent": room.recent,
+                "waiting_room": room.waiting_room,
                 "config": safe_config,
-                "locked": state.locked,
-                "playing": state.playing,
+                "locked": room.locked,
+                "playing": room.playing,
             },
             room=sid,
         )
 
-    @with_state
-    async def handle_get_state(self, state: State, sid: str) -> None:
+    @with_room
+    async def handle_get_state(self, room: Room, sid: str) -> None:
         """Handle the "get-state" message.
 
         Sends the current state to whoever requests it. This failes if the sender
         is not part of any room.
 
         Args:
-            state: The current state of a room
+            room: The room with the state
             sid: The initial sender, and therefore recepient of the "state" message
 
         """
-        await self.send_state(state, sid)
+        await self.send_state(room, sid)
 
-    @with_state
+    @with_room
     async def handle_waiting_room_append(
-        self, state: State, sid: str, data: dict[str, Any]
+        self, room: Room, sid: str, data: dict[str, Any]
     ) -> str | None:
         """Append a song to the waiting room.
 
@@ -486,7 +483,7 @@ class Server:
         connected to.
 
         Args:
-            state: The current state of a room
+            room: The room to append to.
             sid: The session id of the client sending this request
             data: A dictionary encoding the entry, that should be added to the
                 waiting room.
@@ -495,7 +492,7 @@ class Server:
             The uuid of the added entry or None if the entry could not be added
 
         """
-        if not state.client.config["allow_collab_mode"]:
+        if not room.room_config.allow_collab_mode:
             data["collab_mode"] = None
 
         if data.get("collab_mode") not in ["solo", "group", "duet"]:
@@ -515,88 +512,85 @@ class Server:
 
         if (
             "uid" not in data
-            or state.client.config["max_songs_per_person"] is None
+            or room.room_config.max_songs_per_person == 0
             or (
                 (
                     data["uid"] is not None
-                    and len(list(state.queue.find_by_uid(data["uid"])))
-                    < state.client.config["max_songs_per_person"]
+                    and len(list(room.queue.find_by_uid(data["uid"])))
+                    < room.room_config.max_songs_per_person
                 )
                 or (
                     data["uid"] is None
-                    and len(list(state.queue.find_all_by_name(data["performer"])))
-                    < state.client.config["max_songs_per_person"]
+                    and len(list(room.queue.find_all_by_name(data["performer"])))
+                    < room.room_config.max_songs_per_person
                 )
             )
         ):
-            await self.append_to_queue(state, entry, sid)
+            await self.append_to_queue(room, entry, sid)
             return None
 
         entry.uid = data["uid"]
 
-        state.waiting_room.append(entry)
-        await self.broadcast_state(state, sid=sid)
+        room.waiting_room.append(entry)
+        await self.broadcast_state(room)
         await self.sio.emit(
             "get-meta-info",
             entry,
-            room=state.sid,
+            room=room.sid,
         )
         return str(entry.uuid)
 
-    async def append_to_queue(
-        self, state: State, entry: Entry, report_to: str | None = None
-    ) -> None:
+    async def append_to_queue(self, room: Room, entry: Entry, report_to: str | None = None) -> None:
         """Append a song to the queue for a given session.
 
         Checks, if the computed start time is before the configured end time of the
         event, and reports an error, if the end time is exceeded.
 
         Args:
-            state: The state of the room with the queue.
+            room: The room with the queue.
             entry: The entry that contains the song.
             report_to: If an error occurs, who to report to.
 
         """
-        first_song = state.queue.try_peek()
+        first_song = room.queue.try_peek()
         if first_song is None or first_song.started_at is None:
             start_time = datetime.datetime.now().timestamp()
         else:
             start_time = first_song.started_at
 
-        start_time = state.queue.fold(
-            lambda item, time: time + item.duration + state.client.config["preview_duration"] + 1,
+        start_time = room.queue.fold(
+            lambda item, time: time + item.duration + room.room_config.preview_duration + 1,
             start_time,
         )
 
         if (
-            (report_to is None or not await self.is_admin(state, report_to))
-            and state.client.config.get("last_song") is not None
-            and datetime.datetime.fromisoformat(state.client.config["last_song"]).timestamp()
-            < start_time
+            (report_to is None or not await self.is_admin(room, report_to))
+            and room.room_config.last_song is not None
+            and room.room_config.last_song.timestamp() < start_time
         ):
             if report_to is not None:
                 await self.sio.emit(
                     "err",
                     {
                         "type": "QUEUE_FULL",
-                        "end_time": state.client.config["last_song"],
+                        "end_time": room.room_config.last_song,
                     },
                     room=report_to,
                 )
             return
 
-        state.queue.append(entry)
-        await self.broadcast_state(state, sid=report_to)
+        room.queue.append(entry)
+        await self.broadcast_state(room)
 
         await self.sio.emit(
             "get-meta-info",
             entry,
-            room=state.sid,
+            room=room.sid,
         )
 
     @admin
-    @with_state
-    async def handle_media_control(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_media_control(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Forward media control messages to Playback client.
 
         Control command is stored in data['command']. Possible values are:
@@ -605,7 +599,7 @@ class Server:
             - pause
 
         Args:
-            state: The state of a room
+            room: The room of the playback client
             sid: The session id of the client sending this request
             data: A dict with a string value of 'command'
 
@@ -617,79 +611,79 @@ class Server:
             await self.send_message("command not play or pause", sid)
             return
 
-        await self.sio.emit("media-control", {"command": data["command"]}, room=state.sid)
+        await self.sio.emit("media-control", {"command": data["command"]}, room=room.sid)
 
     @playback
-    @with_state
-    async def handle_set_playing(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_set_playing(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Handle the "set_playing" message.
 
         Set the playing state to the contents of data['playing'].
 
         Args:
-            state: The state of a room.
+            room: The room to change the state
             sid: The session id of the client sending this request.
             data: A dictionary with a `playing` key.
 
         """
         if "playing" not in data or type(data["playing"]) is not bool:
-            await self.log_to_playback(state, "Incomplete set-playing message", level="error")
+            await self.log_to_playback(room, "Incomplete set-playing message", level="error")
             return
 
-        state.playing = data["playing"]
-        await self.broadcast_state(state)
+        room.playing = data["playing"]
+        await self.broadcast_state(room)
 
     @admin
-    @with_state
-    async def handle_lock_queue(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_lock_queue(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Locks or unlocks the queue.
 
         When the queue is locked, no entries can be added.
         A truthy value of data['locked'] locks the queue, a falsey value unlocks it.
 
         Args:
-            state: The state of a room
+            room: The room to lock the queue in
             sid: The session id of the client sending this request
             data: A dict with a boolean enty of 'locked'.
 
         """
         if "locked" not in data:
-            await self.log_to_playback(state, "Incompatible call to lock queue", "warning")
+            await self.log_to_playback(room, "Incompatible call to lock queue", "warning")
             return
 
         if data["locked"]:
-            state.locked = True
+            room.locked = True
         elif not data["locked"]:
-            state.locked = False
-        await self.broadcast_state(state)
+            room.locked = False
+        await self.broadcast_state(room)
 
     @admin
-    @with_state
-    async def handle_show_config(self, state: State, sid: str) -> None:
+    @with_room
+    async def handle_show_config(self, room: Room, sid: str) -> None:
         """Send the public config to webclient.
 
         This will only be send if the client is on an admin connection.
 
         Args:
-            state: The state of a room.
+            room: The room to return the config for
             sid: The session id of the client sending this request
 
         """
         await self.sio.emit(
             "config",
-            state.client.config,
+            asdict(room.room_config),
             sid,
         )
 
     @admin
-    @with_state
-    async def handle_update_config(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_update_config(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Forward an updated config from an authorized webclient to the playback client.
 
         This is currently untrested and should be used with caution.
 
         Args:
-            state: The state of a room.
+            room: The room to update the config of
             sid: The session id of the client sending this request
             data: A dictionary encoding the new configuration
 
@@ -699,14 +693,14 @@ class Server:
             await self.sio.emit(
                 "update_config",
                 DEFAULT_CONFIG | config,
-                state.sid,
+                room.sid,
             )
-            state.client.config = DEFAULT_CONFIG | config
+            room.room_config = RoomConfig.from_data(DEFAULT_CONFIG | config)
         except JSONDecodeError:
             await self.sio.emit("err", {"type": "JSON_MALFORMED"}, room=sid)
 
-    @with_state
-    async def handle_append(self, state: State, sid: str, data: dict[str, Any]) -> str | None:
+    @with_room
+    async def handle_append(self, room: Room, sid: str, data: dict[str, Any]) -> str | None:
         """Handle the "append" message.
 
         This should be called from a web client. Appends the entry, that is encoded
@@ -734,7 +728,7 @@ class Server:
         function.
 
         Args:
-            state: The state of a room.
+            room: The room to append the song to
             sid: The session id of the client sending this request
             data: A dictionary encoding the entry, that should be added to the
                 queue.
@@ -743,7 +737,7 @@ class Server:
             The uuid of the added entry or None if the entry could not be added
 
         """
-        if state.locked and not await self.is_admin(state, sid):
+        if room.locked and not await self.is_admin(room, sid):
             await self.sio.emit(
                 "err",
                 {"type": "QUEUE_LOCKED"},
@@ -759,7 +753,7 @@ class Server:
             await self.sio.emit("err", {"type": "PROFANITY", "name": data["performer"]}, room=sid)
             return None
 
-        if not state.client.config["allow_collab_mode"]:
+        if not room.room_config.allow_collab_mode:
             data["collab_mode"] = None
 
         if data.get("collab_mode") not in ["solo", "group", "duet"]:
@@ -777,10 +771,10 @@ class Server:
             incomplete_data=True,
         )
 
-        if state.client.config["max_songs_per_person"] is not None:
-            songs_in_queue = list(state.queue.find_all_by_name(entry.performer))
+        if room.room_config.max_songs_per_person > 0:
+            songs_in_queue = list(room.queue.find_all_by_name(entry.performer))
 
-            if len(songs_in_queue) >= state.client.config["max_songs_per_person"]:
+            if len(songs_in_queue) >= room.room_config.max_songs_per_person:
                 old_entries = [
                     {
                         "artist": old_entry.artist,
@@ -799,15 +793,15 @@ class Server:
                 )
                 return None
 
-        logger.debug(f"Appending {entry} to queue in room {state.sid}")
+        logger.debug(f"Appending {entry} to queue in room {room.sid}")
         entry.uid = data.get("uid")
 
-        await self.append_to_queue(state, entry, sid)
+        await self.append_to_queue(room, entry, sid)
         return str(entry.uuid)
 
     @playback
-    @with_state
-    async def handle_meta_info(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_meta_info(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Handle the "meta-info" message.
 
         Updated a :py:class:syng.entry.Entry`, that is encoded in the data
@@ -817,34 +811,34 @@ class Server:
         Afterwards send the updated queue to all members of the room.
 
         Args:
-            state: The state of a room.
+            room: The room to update the metainfo in
             sid: The session id of the client sending this request.
             data: A dictionary encoding the entry to update (already with the
                 new metadata)
 
         """
-        state.queue.update(
+        room.queue.update(
             data["uuid"],
             lambda item: item.update(**data["meta"], incomplete_data=False),
         )
 
-        entry = state.queue.find_by_uuid(data["uuid"])
+        entry = room.queue.find_by_uuid(data["uuid"])
         if entry is not None:
             if not data.get("valid", False):
                 await self.log_to_playback(
-                    state, f"Entry {entry.ident} is not valid.", level="error"
+                    room, f"Entry {entry.ident} is not valid.", level="error"
                 )
-                await state.queue.remove(entry)
+                await room.queue.remove(entry)
         else:
-            for entry in state.waiting_room:
+            for entry in room.waiting_room:
                 if entry.uuid == data["uuid"] or str(entry.uuid) == data["uuid"]:
                     entry.update(**data["meta"], incomplete_data=False)
 
-        await self.broadcast_state(state, sid=sid)
+        await self.broadcast_state(room)
 
     @playback
-    @with_state
-    async def handle_get_first(self, state: State, sid: str) -> None:
+    @with_room
+    async def handle_get_first(self, room: Room, sid: str) -> None:
         """Handle the "get-first" message.
 
         This message is send by the playback client, once it has connected. It
@@ -858,19 +852,19 @@ class Server:
         :py:func:`syng.client.handle_play` function.
 
         Args:
-            state: State of the room.
+            room: The room of the queue
             sid: The session id of the requesting client
 
         """
-        current = await state.queue.peek()
+        current = await room.queue.peek()
         current.started_at = datetime.datetime.now().timestamp()
 
         await self.sio.emit("play", current, room=sid)
 
     @admin
-    @with_state
+    @with_room
     async def handle_queue_to_waiting_room(
-        self, state: State, sid: str, data: dict[str, Any]
+        self, room: Room, sid: str, data: dict[str, Any]
     ) -> None:
         """Handle the "queue-to-waiting" message.
 
@@ -879,32 +873,33 @@ class Server:
         allowed songs in the queue, this function returns without modifying the data.
 
         Args:
-            state: State of the room.
+            room: The room for the change
             sid: The session id of the requesting client
             data: dictionary containing at least the uuid of the entry.
 
         """
-        entry = state.queue.find_by_uuid(data["uuid"])
+        entry = room.queue.find_by_uuid(data["uuid"])
         if entry is not None:
-            performer_entries = list(state.queue.find_all_by_name(entry.performer))
-            if state.client.config["max_songs_per_person"] is None or state.client.config[
-                "max_songs_per_person"
-            ] >= len(performer_entries):
+            performer_entries = list(room.queue.find_all_by_name(entry.performer))
+            if (
+                room.room_config.max_songs_per_person == 0
+                or room.room_config.max_songs_per_person >= len(performer_entries)
+            ):
                 await self.log_to_playback(
-                    state,
+                    room,
                     f"Not adding {entry} to waiting room. Performer has only "
                     f"{len(performer_entries)} entries in the queue",
                     level="warning",
                 )
                 return
-            await state.queue.remove(entry)
-            state.waiting_room.append(entry)
-            await self.broadcast_state(state, sid=sid)
+            await room.queue.remove(entry)
+            room.waiting_room.append(entry)
+            await self.broadcast_state(room)
 
     @admin
-    @with_state
+    @with_room
     async def handle_waiting_room_to_queue(
-        self, state: State, sid: str, data: dict[str, Any]
+        self, room: Room, sid: str, data: dict[str, Any]
     ) -> None:
         """Handle the "waiting-room-to-queue" message.
 
@@ -912,20 +907,20 @@ class Server:
         the queue.
 
         Args:
-            state: State of the room.
+            room: The room of the change
             sid: The session id of the requesting client
             data: Dictionary containing at least the uuid of the entry.
 
         """
         entry = next(
-            (wr_entry for wr_entry in state.waiting_room if str(wr_entry.uuid) == data["uuid"]),
+            (wr_entry for wr_entry in room.waiting_room if str(wr_entry.uuid) == data["uuid"]),
             None,
         )
         if entry is not None:
-            state.waiting_room.remove(entry)
-            await self.append_to_queue(state, entry, sid)
+            room.waiting_room.remove(entry)
+            await self.append_to_queue(room, entry, sid)
 
-    async def add_songs_from_waiting_room(self, state: State) -> None:
+    async def add_songs_from_waiting_room(self, room: Room) -> None:
         """Add all songs from the waiting room, that should be added to the queue.
 
         If max_songs_per_person is not set, this exits immediatly.
@@ -936,23 +931,23 @@ class Server:
         This should be called every time a song leaves the queue.
 
         Args:
-            state: State of the room holding the queue.
+            room: The room holding the queue.
 
         """
-        if state.client.config["max_songs_per_person"] is None:
+        if room.room_config.max_songs_per_person == 0:
             return
 
         wrs_to_remove = []
-        for wr_entry in state.waiting_room:
-            songs_in_queue = list(state.queue.find_all_by_name(wr_entry.performer))
-            if len(songs_in_queue) < state.client.config["max_songs_per_person"]:
-                await self.append_to_queue(state, wr_entry)
+        for wr_entry in room.waiting_room:
+            songs_in_queue = list(room.queue.find_all_by_name(wr_entry.performer))
+            if len(songs_in_queue) < room.room_config.max_songs_per_person:
+                await self.append_to_queue(room, wr_entry)
                 wrs_to_remove.append(wr_entry)
 
         for wr_entry in wrs_to_remove:
-            state.waiting_room.remove(wr_entry)
+            room.waiting_room.remove(wr_entry)
 
-    async def discard_first(self, state: State) -> Entry:
+    async def discard_first(self, room: Room) -> Entry:
         """Get the first element of the queue and handle resulting triggers.
 
         This function is used to get the first element of the queue, and handle
@@ -962,24 +957,24 @@ class Server:
         This function waits until at least one element is in the queue.
 
         Args:
-            state: State of the room to get the first element from.
+            room: The room to get the first element from.
 
         Returns:
             First element of the queue.
 
         """
-        old_entry = await state.queue.popleft()
+        old_entry = await room.queue.popleft()
 
-        await self.add_songs_from_waiting_room(state)
+        await self.add_songs_from_waiting_room(room)
 
-        state.recent.append(old_entry)
-        state.last_seen = datetime.datetime.now()
+        room.recent.append(old_entry)
+        room.last_seen = datetime.datetime.now()
 
         return old_entry
 
     @playback
-    @with_state
-    async def handle_pop_then_get_next(self, state: State, sid: str) -> None:
+    @with_room
+    async def handle_pop_then_get_next(self, room: Room, sid: str) -> None:
         """Handle the "pop-then-get-next" message.
 
         This function acts similar to the :py:func:`handle_get_first` function. The
@@ -993,16 +988,16 @@ class Server:
         :py:func:`syng.client.handle_play` function.
 
         Args:
-            state: State of the room.
+            room: The room to get the next song from.
             sid: The session id of the requesting playback client
 
         """
-        await self.discard_first(state)
-        await self.broadcast_state(state, sid=sid)
+        await self.discard_first(room)
+        await self.broadcast_state(room)
 
-        current = await state.queue.peek()
+        current = await room.queue.peek()
         current.started_at = datetime.datetime.now().timestamp()
-        await self.broadcast_state(state, sid=sid)
+        await self.broadcast_state(room)
 
         await self.sio.emit("play", current, room=sid)
 
@@ -1069,8 +1064,8 @@ class Server:
         return True
 
     @admin
-    @with_state
-    async def handle_import_queue(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_import_queue(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Handle the "import-queue" message.
 
         This will add entries to the queue and waiting room from the client.
@@ -1080,7 +1075,7 @@ class Server:
             - `waiting_room`, a list of entries to import into the waiting room
 
         Args:
-            state: The state of the room.
+            room: The room to import the queue in
             sid: The session id of the client sending this request
             data: A dictionary with the keys described above
 
@@ -1089,11 +1084,11 @@ class Server:
         waiting_room_entries = [Entry(**entry) for entry in data.get("waiting_room", [])]
         recent_entries = [Entry(**entry) for entry in data.get("recent", [])]
 
-        state.queue.extend(queue_entries)
-        state.waiting_room.extend(waiting_room_entries)
-        state.recent.extend(recent_entries)
+        room.queue.extend(queue_entries)
+        room.waiting_room.extend(waiting_room_entries)
+        room.recent.extend(recent_entries)
 
-        await self.broadcast_state(state, sid=sid)
+        await self.broadcast_state(room)
 
     @admin
     async def handle_remove_room(self, sid: str) -> None:
@@ -1109,7 +1104,7 @@ class Server:
         """
         async with self.sio.session(sid) as session:
             room = cast(str, session["room"])
-        if room not in self.clients:
+        if room not in self.rooms:
             await self.sio.emit(
                 "msg",
                 {"type": "error", "msg": f"Room {room} does not exist."},
@@ -1121,7 +1116,7 @@ class Server:
         for client, _ in self.sio.manager.get_participants("/", room):
             await self.sio.leave_room(client, room)
             await self.sio.disconnect(client)
-        del self.clients[room]
+        del self.rooms[room]
         logger.info("Removed room %s", room)
 
     async def handle_connect(
@@ -1165,16 +1160,16 @@ class Server:
             ConnectionRefusedError: If the room does not exist.
 
         """
-        if auth["room"] in self.clients:
+        if auth["room"] in self.rooms:
             logger.info("Client %s registered for room %s", sid, auth["room"])
             async with self.sio.session(sid) as session:
                 session["room"] = auth["room"]
                 await self.sio.enter_room(sid, session["room"])
-            state = self.clients[session["room"]]
+            state = self.rooms[session["room"]]
             await self.send_state(state, sid)
-            is_admin = False
+            is_admin: bool = False
             if "secret" in auth:
-                is_admin = auth["secret"] == state.client.config["secret"]
+                is_admin = auth.get("secret") == state.room_config.secret
                 async with self.sio.session(sid) as session:
                     session["admin"] = is_admin
             await self.sio.emit("admin", is_admin, room=sid)
@@ -1211,7 +1206,7 @@ class Server:
         If no room is provided, a fresh room id is generated.
 
         If the client provides a new room, or a new room id was generated, the
-        server will create a new :py:class:`State` object and associate it with
+        server will create a new :py:class:`Room` object and associate it with
         the room id. The state will be initialized with a queue and recent
         list, an initial config as well as no sources (yet).
 
@@ -1248,7 +1243,7 @@ class Server:
 
         def gen_id(length: int = 4) -> str:
             client_id = "".join([random.choice(string.ascii_letters) for _ in range(length)])
-            if client_id in self.clients:
+            if client_id in self.rooms:
                 client_id = gen_id(length + 1)
             return client_id
 
@@ -1279,16 +1274,15 @@ class Server:
         async with self.sio.session(sid) as session:
             session["room"] = room
 
-        if room in self.clients:
-            old_state: State = self.clients[room]
-            if data["config"]["secret"] == old_state.client.config["secret"]:
+        if room in self.rooms:
+            old_room: Room = self.rooms[room]
+            if data["config"]["secret"] == old_room.room_config.secret:
                 logger.info("Got new playback client connection for %s", room)
-                old_state.sid = sid
-                old_state.client = Client(
-                    config=DEFAULT_CONFIG | data["config"],
-                )
+                old_room.sid = sid
+                old_room.room_config = RoomConfig.from_data(DEFAULT_CONFIG | data["config"])
+
                 await self.sio.enter_room(sid, room)
-                await self.send_state(self.clients[room], sid)
+                await self.send_state(self.rooms[room], sid)
             else:
                 logger.warning("Got wrong secret for %s", room)
                 raise ConnectionRefusedError(f"Wrong secret for room {room}.")
@@ -1298,24 +1292,22 @@ class Server:
             initial_waiting_room = [Entry(**entry) for entry in data["waiting_room"]]
             initial_recent = [Entry(**entry) for entry in data["recent"]]
 
-            self.clients[room] = State(
+            self.rooms[room] = Room(
                 queue=Queue(initial_entries),
                 waiting_room=initial_waiting_room,
                 recent=initial_recent,
                 sid=sid,
-                client=Client(
-                    config=DEFAULT_CONFIG | data["config"],
-                ),
+                room_config=RoomConfig.from_data(DEFAULT_CONFIG | data["config"]),
                 locked=data["config"].get("initial_queue_state", "Unlocked") == "Locked",
                 playing=False,
             )
 
             await self.sio.enter_room(sid, room)
-            await self.send_state(self.clients[room], sid)
+            await self.send_state(self.rooms[room], sid)
 
     @admin
-    @with_state
-    async def handle_skip_current(self, state: State, sid: str) -> None:
+    @with_room
+    async def handle_skip_current(self, room: Room, sid: str) -> None:
         """Handle a "skip-current" message.
 
         If this comes from an admin connection, forward the "skip-current" message
@@ -1323,71 +1315,71 @@ class Server:
         :py:func:`syng.client.handle_skip_current` function.
 
         Args:
-            state: The state of the room.
+            room: The room to skip the song in.
             sid: The session id of the client, requesting.
 
         """
-        old_entry = await self.discard_first(state)
-        await self.sio.emit("skip-current", old_entry, room=state.sid)
-        await self.broadcast_state(state, sid=sid)
+        old_entry = await self.discard_first(room)
+        await self.sio.emit("skip-current", old_entry, room=room.sid)
+        await self.broadcast_state(room)
 
     @admin
-    @with_state
-    async def handle_move_to(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_move_to(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Handle the "move-to" message.
 
         If on an admin connection, moves the entry specified in the data to the
         position specified in the data.
 
         Args:
-            state: The state of the room.
+            room: The room.
             sid: The session id of the client requesting.
             data: A dictionary with at least an "uuid" and a "target" entry
 
         """
-        await state.queue.move_to(data["uuid"], data["target"])
-        await self.broadcast_state(state, sid=sid)
+        await room.queue.move_to(data["uuid"], data["target"])
+        await self.broadcast_state(room)
 
     @admin
-    @with_state
-    async def handle_move_up(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_move_up(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Handle the "move-up" message.
 
         If on an admin connection, moves up the entry specified in the data by one
         place in the queue.
 
         Args:
-            state: The state of the room.
+            room: The room to make the change in.
             sid: The session id of the client requesting.
             data: A dictionary with at least an "uuid" entry
         """
-        await state.queue.move_up(data["uuid"])
-        await self.broadcast_state(state, sid=sid)
+        await room.queue.move_up(data["uuid"])
+        await self.broadcast_state(room)
 
     @admin
-    @with_state
-    async def handle_skip(self, state: State, sid: str, data: dict[str, Any]) -> None:
+    @with_room
+    async def handle_skip(self, room: Room, sid: str, data: dict[str, Any]) -> None:
         """Handle the "skip" message.
 
         If on an admin connection, removes the entry specified by data["uuid"]
         from the queue or the waiting room. Triggers the waiting room.
 
         Args:
-            state: The state of the room.
+            room: The room with the skip.
             sid: The session id of the client requesting.
             data: A dictionary with at least an "uuid" entry.
 
         """
-        entry = state.queue.find_by_uuid(data["uuid"])
+        entry = room.queue.find_by_uuid(data["uuid"])
         if entry is not None:
             logger.info("Skipping %s", entry)
 
-            await self.add_songs_from_waiting_room(state)
+            await self.add_songs_from_waiting_room(room)
 
-            await state.queue.remove(entry)
+            await room.queue.remove(entry)
 
         first_entry_index = None
-        for idx, wr_entry in enumerate(state.waiting_room):
+        for idx, wr_entry in enumerate(room.waiting_room):
             if wr_entry.uuid == data["uuid"]:
                 first_entry_index = idx
                 break
@@ -1395,10 +1387,10 @@ class Server:
         if first_entry_index is not None:
             logger.info(
                 "Deleting %s from waiting room",
-                state.waiting_room[first_entry_index],
+                room.waiting_room[first_entry_index],
             )
-            del state.waiting_room[first_entry_index]
-        await self.broadcast_state(state, sid=sid)
+            del room.waiting_room[first_entry_index]
+        await self.broadcast_state(room)
 
     async def handle_disconnect(self, sid: str) -> None:
         """Handle the "disconnect" message.
@@ -1416,8 +1408,8 @@ class Server:
         if room is not None:
             await self.sio.leave_room(sid, room)
 
-    @with_state
-    async def handle_search(self, state: State, sid: str, data: dict[str, Any]) -> str:
+    @with_room
+    async def handle_search(self, room: Room, sid: str, data: dict[str, Any]) -> str:
         """Handle the "search" message.
 
         Forwards the search to the playback client.
@@ -1428,7 +1420,7 @@ class Server:
         client.
 
         Args:
-            state: The state of the room.
+            room: The room with the playback client.
             sid: The session id of the client requesting.
             data: A dictionary with at least a "query" entry.
 
@@ -1440,7 +1432,7 @@ class Server:
         search_id = uuid.uuid4()
 
         await self.sio.emit(
-            "search", {"query": query, "sid": sid, "search_id": search_id}, room=state.sid
+            "search", {"query": query, "sid": sid, "search_id": search_id}, room=room.sid
         )
         return str(search_id)
 
@@ -1514,14 +1506,14 @@ class Server:
         """
         logger.info("Start Cleanup")
         to_remove: list[str] = []
-        for sid, state in self.clients.items():
+        for sid, state in self.rooms.items():
             logger.debug("Client %s, last seen: %s", sid, str(state.last_seen))
             if state.last_seen + datetime.timedelta(hours=4) < datetime.datetime.now():
                 logger.info("No activity for 4 hours, removing %s", sid)
                 to_remove.append(sid)
         for sid in to_remove:
             await self.sio.disconnect(sid)
-            del self.clients[sid]
+            del self.rooms[sid]
 
         # The internal loop counter does not use a regular timestamp, so we need to convert between
         # regular datetime and the async loop time
