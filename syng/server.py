@@ -19,7 +19,6 @@ import random
 import string
 import subprocess
 import uuid
-from argparse import Namespace
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 from json.decoder import JSONDecodeError
@@ -190,18 +189,56 @@ class State:
 class Server:
     """Server class, handling the rooms, their queues and connections."""
 
-    def __init__(self) -> None:
-        """Initialize the internal SocketIO server."""
+    def __init__(self, root_folder: str, registration_keyfile: str | None, private: bool) -> None:
+        """Initialize the internal SocketIO server.
+
+        Args:
+            root_folder: the root folder of the web client
+            registration_keyfile: the file containing the registration keys
+            private: if the server is private
+
+        """
         self.sio = socketio.AsyncServer(
             cors_allowed_origins="*", logger=True, engineio_logger=False, json=jsonencoder
         )
         self.app = web.Application()
+        self._initialize_app(root_folder, registration_keyfile, private)
         self.runner = web.AppRunner(self.app)
+
         self.admin_app = web.Application()
         self.admin_runner = web.AppRunner(self.admin_app)
         self.clients: dict[str, State] = {}
         self.sio.attach(self.app)
         self.register_handlers()
+
+    def _initialize_app(
+        self, root_folder: str, registration_keyfile: str | None, private: bool
+    ) -> None:
+        if registration_keyfile:
+            self.app["registration-keyfile"] = registration_keyfile
+        self.app["root_folder"] = root_folder
+        _ = self.app.add_routes([web.static("/assets/", os.path.join(root_folder, "assets/"))])
+        _ = self.app.router.add_route("*", "/", self.root_handler)
+        _ = self.app.router.add_route("*", "/{room}", self.root_handler)
+        _ = self.app.router.add_route("*", "/{room}/", self.root_handler)
+        try:
+            git_proc = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"], stdout=subprocess.PIPE
+            )
+            git_sha = git_proc.stdout.decode("utf8").strip()
+        except FileNotFoundError:
+            git_sha = ""
+
+        if not git_sha:
+            git_sha = "unknown"
+
+        self.app["commit"] = git_sha
+        self.app["type"] = "private" if private else "public"
+
+        self.app.cleanup_ctx.append(self.background_tasks)
+
+    def _initialize_admin_app(self) -> None:
+        _ = self.admin_app.router.add_route("*", "/", self.admin_handler)
 
     def register_handlers(self) -> None:
         """Register each message to their accompaning handler."""
@@ -1550,56 +1587,25 @@ class Server:
         while True:
             await asyncio.sleep(3600)
 
-    def run(self, args: Namespace) -> None:
+    def run(
+        self,
+        host: str,
+        port: int,
+        admin_port: int | None,
+    ) -> None:
         """Run the server.
 
-        `args` consists of the following attributes:
-            - `host`, the host to bind to
-            - `port`, the port to bind to
-            - `root_folder`, the root folder of the web client
-            - `registration_keyfile`, the file containing the registration keys
-            - `private`, if the server is private
-            - `admin_port`, the port for the admin interface
-
         Args:
-            args: The command line arguments
-
+            host: the host to bind to
+            port: the port to bind to
+            admin_port: the port for the admin interface
         """
-        try:
-            git_proc = subprocess.run(
-                ["git", "rev-parse", "--short", "HEAD"], stdout=subprocess.PIPE
-            )
-            git_sha = git_proc.stdout.decode("utf8").strip()
-        except FileNotFoundError:
-            git_sha = ""
-
-        if not git_sha:
-            git_sha = "unknown"
-
-        self.app["commit"] = git_sha
-        self.app["type"] = "private" if args.private else "public"
-        if args.registration_keyfile:
-            self.app["registration-keyfile"] = args.registration_keyfile
-
-        self.app["root_folder"] = args.root_folder
-
-        self.app.add_routes(
-            [web.static("/assets/", os.path.join(self.app["root_folder"], "assets/"))]
-        )
-
-        self.app.router.add_route("*", "/", self.root_handler)
-        self.app.router.add_route("*", "/{room}", self.root_handler)
-        self.app.router.add_route("*", "/{room}/", self.root_handler)
-        self.admin_app.router.add_route("*", "/", self.admin_handler)
-
-        self.app.cleanup_ctx.append(self.background_tasks)
-
         try:
             asyncio.run(
                 self.run_apps(
-                    args.host,
-                    args.port,
-                    args.admin_port,
+                    host,
+                    port,
+                    admin_port,
                 )
             )
         except KeyboardInterrupt:
@@ -1611,15 +1617,29 @@ class Server:
             logger.info("Server shut down.")
 
 
-def run_server(args: Namespace) -> None:
+def run_server(
+    log_level: str,
+    host: str,
+    port: int,
+    admin_port: int | None,
+    root_folder: str,
+    registration_keyfile: str | None,
+    private: bool,
+) -> None:
     """Create and run the server.
 
     Args:
-        args: The command line arguments
+        log_level: loglevel (see `logging` Module)
+        host: the host to bind to
+        port: the port to bind to
+        admin_port: the port for the admin interface
+        root_folder: the root folder of the web client
+        registration_keyfile: the file containing the registration keys
+        private: if the server is private
 
     """
-    loglevel = getattr(logging, args.log_level.upper(), logging.WARNING)
+    loglevel = getattr(logging, log_level.upper(), logging.WARNING)
     logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
     logger.setLevel(loglevel)
-    server = Server()
-    server.run(args)
+    server = Server(root_folder, registration_keyfile, private)
+    server.run(host, port, admin_port)

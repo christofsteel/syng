@@ -111,7 +111,15 @@ def main() -> None:
     elif args.action == "server":
         from syng.server import run_server
 
-        run_server(args)
+        run_server(
+            args.log_level,
+            args.host,
+            args.port,
+            args.admin_port,
+            args.root_folder,
+            args.registration_keyfile,
+            args.private,
+        )
     elif args.action == "gui":
         from syng.gui import run_gui
 
