@@ -16,9 +16,9 @@ GUI usage: syng gui [--config-file CONFIG_FILE]
 The config file for the client should be a yaml file in the following style::
 
       sources:
-        SOURCE1:  
+        SOURCE1:
           configuration for SOURCE
-        SOURCE2: 
+        SOURCE2:
           configuration for SOURCE
         ...
       config:
