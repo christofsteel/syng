@@ -10,8 +10,19 @@ from syng.song_queue import Queue
 
 
 @dataclass
+class PublicConfig:
+    """Public information about the configuration for a room."""
+
+    preview_duration: int
+    last_song: datetime | None
+    waiting_room_policy: str | None
+    max_songs_per_person: int
+    allow_collab_mode: bool
+
+
+@dataclass
 class RoomConfig:
-    """Client object, containing the information the server needs to know about the client.
+    """Configuration object, containing the information the server needs to know about the room.
 
     In case a new playback client connects to a room, these values can be
     overwritten.
@@ -26,7 +37,7 @@ class RoomConfig:
             * `preview_duration` (`Optional[int]`): The duration in seconds the
                 playback client shows a preview for the next song. This is accounted for
                 in the calculation of the ETA for songs later in the queue.
-            * `last_song` (`Optional[float]`): A timestamp, defining the end of the queue.
+            * `last_song` (`Optional[datetime]`): A timestamp, defining the end of the queue.
             * `waiting_room_policy` (Optional[str]): One of:
                 - `forced`, if a performer is already in the queue, they are put in the
                         waiting room.
@@ -47,8 +58,17 @@ class RoomConfig:
     max_songs_per_person: int
     allow_collab_mode: bool
 
+    def public_config(self) -> PublicConfig:
+        return PublicConfig(
+            preview_duration=self.preview_duration,
+            last_song=self.last_song,
+            waiting_room_policy=self.waiting_room_policy,
+            max_songs_per_person=self.max_songs_per_person,
+            allow_collab_mode=self.allow_collab_mode,
+        )
+
     @classmethod
-    def from_data(cls, data: dict[str, Any]) -> Self:
+    def from_data(cls, data: dict[str, str | int | bool]) -> Self:
         """Create a configuration from a dictionary.
 
         The dictionary must at least have a "secret". The fields are (runtime) typechecked.
@@ -112,21 +132,3 @@ class Room:
     locked: bool
     playing: bool
     last_seen: datetime = field(init=False, default_factory=datetime.now)
-
-
-#    def __init__(
-#        self,
-#        queue: Queue,
-#        waiting_room: list[Entry],
-#        recent: list[Entry],
-#        playback_sid: str,
-#        room_config: RoomConfig,
-#    ):
-#        self.queue = queue
-#        self.waiting_room = waiting_room
-#        self.recent = recent
-#        self.sid = playback_sid
-#        self.room_config = room_config
-#        self.last_seen = datetime.now()
-#        self.locked = True
-#        self.playing = False

@@ -2,11 +2,13 @@
 
 import json
 from dataclasses import asdict
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from syng.config import Config, serialize_config
 from syng.entry import Entry
+from syng.messages import Message
 from syng.result import Result
 from syng.song_queue import Queue
 
@@ -39,6 +41,10 @@ class SyngEncoder(json.JSONEncoder):
             return asdict(o)
         if isinstance(o, Queue):
             return o.to_list()
+        if isinstance(o, Message):
+            return asdict(o)
+        if isinstance(o, datetime):
+            return o.timestamp()
         return json.JSONEncoder.default(self, o)
 
 

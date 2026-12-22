@@ -24,7 +24,6 @@ from dataclasses import asdict
 from json.decoder import JSONDecodeError
 from typing import Any, Concatenate, cast, final
 
-import socketio
 from aiohttp import web
 from glin_profanity import Filter
 from socketio.exceptions import ConnectionRefusedError
@@ -32,8 +31,10 @@ from socketio.exceptions import ConnectionRefusedError
 from syng import SYNG_PROTOCOL_VERSION, SYNG_VERSION, __version__, jsonencoder
 from syng.entry import Entry
 from syng.log import logger
+from syng.messages import StateMessage
 from syng.result import Result
-from syng.room import Room, RoomConfig
+from syng.room import PublicConfig, Room, RoomConfig
+from syng.socketio_typed import TypedAsyncServer
 from syng.song_queue import Queue
 
 DEFAULT_CONFIG = {
@@ -134,7 +135,7 @@ class Server:
             private: if the server is private
 
         """
-        self.sio = socketio.AsyncServer(
+        self.sio = TypedAsyncServer(
             cors_allowed_origins="*", logger=True, engineio_logger=False, json=jsonencoder
         )
         self.app = web.Application()
@@ -375,20 +376,15 @@ class Server:
             sid: The recepient of the "state" message
 
         """
-        safe_config = {
-            k: v for k, v in asdict(room.room_config).items() if k not in ["secret", "key"]
-        }
-
-        await self.sio.emit(
-            "state",
-            {
-                "queue": room.queue,
-                "recent": room.recent,
-                "waiting_room": room.waiting_room,
-                "config": safe_config,
-                "locked": room.locked,
-                "playing": room.playing,
-            },
+        await self.sio.emit_state(
+            StateMessage(
+                queue=room.queue.to_list(),
+                waiting_room=room.waiting_room,
+                recent=room.recent,
+                config=room.room_config.public_config(),
+                locked=room.locked,
+                playing=room.playing,
+            ),
             room=sid,
         )
 
