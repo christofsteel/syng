@@ -1,3 +1,5 @@
+"""Module for a typed extension to SocketIO server and client."""
+
 from dataclasses import asdict
 
 import socketio
@@ -6,8 +8,16 @@ from syng.messages import Message, StateMessage
 
 
 class TypedAsyncServer(socketio.AsyncServer):
-    async def emit_message(self, name: str, message: Message, room: str):
-        await self.emit(name, asdict(message), room=room)
+    """Typeaware SocketIO Server.
 
-    async def emit_state(self, message: StateMessage, room: str):
-        await self.emit_message("state", message, room)
+    Instead of emiting messages as dicts, each message type is properly defined.
+    """
+
+    async def emit_message(self, message: Message, room: str) -> None:
+        """Sends a message to a client.
+
+        Arguments:
+            message: The message to send
+            room: The room to send the message to
+        """
+        await self.emit(message.message_name(), asdict(message), room=room)

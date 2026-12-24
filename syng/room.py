@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Self
+from typing import Self
 
 from syng.entry import Entry
 from syng.safeload import validate_get, validate_get_or_None, validate_get_or_raise
@@ -59,6 +59,11 @@ class RoomConfig:
     allow_collab_mode: bool
 
     def public_config(self) -> PublicConfig:
+        """Generate a room config without private fields.
+
+        Returns:
+            PublicConfig
+        """
         return PublicConfig(
             preview_duration=self.preview_duration,
             last_song=self.last_song,
