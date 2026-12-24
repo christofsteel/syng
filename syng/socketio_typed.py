@@ -1,10 +1,45 @@
 """Module for a typed extension to SocketIO server and client."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
+from typing import Any, Concatenate
 
 import socketio
 
-from syng.messages import Message, StateMessage
+from syng.messages import Message
+
+
+def with_message[S, T, M: Message, **P](
+    message_type: type[M],
+) -> Callable[
+    [Callable[Concatenate[S, str, M, P], Awaitable[T]]],
+    Callable[Concatenate[S, str, dict[str, Any], P], Awaitable[T]],  # pyright: ignore[reportExplicitAny]
+]:
+    """Deserialise socketio data to a given message type.
+
+    Arguments:
+        message_type: Message type to deserialize
+
+    Returns:
+        Decorator to apply deserialization
+    """
+
+    def wrapper(
+        func: Callable[Concatenate[S, str, M, P], Awaitable[T]],
+    ) -> Callable[Concatenate[S, str, dict[str, Any], P], Awaitable[T]]:  # pyright: ignore[reportExplicitAny]
+        async def inner(
+            self: S,
+            sid: str,
+            data: dict[str, Any],  # pyright: ignore[reportExplicitAny]
+            /,
+            *args: P.args,
+            **kwargs: P.kwargs,
+        ) -> T:
+            return await func(self, sid, message_type.deserialize(data), *args, **kwargs)
+
+        return inner
+
+    return wrapper
 
 
 class TypedAsyncServer(socketio.AsyncServer):
