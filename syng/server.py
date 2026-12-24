@@ -31,10 +31,10 @@ from socketio.exceptions import ConnectionRefusedError
 from syng import SYNG_PROTOCOL_VERSION, SYNG_VERSION, __version__, jsonencoder
 from syng.entry import Entry
 from syng.log import logger
-from syng.messages import StateMessage
+from syng.messages import AppendMessage, StateMessage
 from syng.result import Result
-from syng.room import PublicConfig, Room, RoomConfig
-from syng.socketio_typed import TypedAsyncServer
+from syng.room import Room, RoomConfig
+from syng.socketio_typed import TypedAsyncServer, with_message
 from syng.song_queue import Queue
 
 DEFAULT_CONFIG = {
@@ -376,7 +376,7 @@ class Server:
             sid: The recepient of the "state" message
 
         """
-        await self.sio.emit_state(
+        await self.sio.emit_message(
             StateMessage(
                 queue=room.queue.to_list(),
                 waiting_room=room.waiting_room,
@@ -629,8 +629,9 @@ class Server:
         except JSONDecodeError:
             await self.sio.emit("err", {"type": "JSON_MALFORMED"}, room=sid)
 
+    @with_message(AppendMessage)
     @with_room
-    async def handle_append(self, room: Room, sid: str, data: dict[str, Any]) -> str | None:
+    async def handle_append(self, room: Room, sid: str, data: AppendMessage) -> str | None:
         """Handle the "append" message.
 
         This should be called from a web client. Appends the entry, that is encoded
@@ -675,29 +676,30 @@ class Server:
             )
             return None
 
-        if len(data["performer"]) > 50:
-            await self.sio.emit("err", {"type": "NAME_LENGTH", "name": data["performer"]}, room=sid)
+        if len(data.performer) > 50:
+            await self.sio.emit("err", {"type": "NAME_LENGTH", "name": data.performer}, room=sid)
             return None
 
-        if Filter().is_profane(data["performer"]):
-            await self.sio.emit("err", {"type": "PROFANITY", "name": data["performer"]}, room=sid)
+        if Filter().is_profane(data.performer):
+            await self.sio.emit("err", {"type": "PROFANITY", "name": data.performer}, room=sid)
             return None
 
         if not room.room_config.allow_collab_mode:
-            data["collab_mode"] = None
+            data.collab_mode = None
 
-        if data.get("collab_mode") not in ["solo", "group", "duet"]:
-            data["collab_mode"] = None
+        if data.collab_mode not in ["solo", "group", "duet"]:
+            data.collab_mode = None
 
+        print(data)
         entry = Entry(
-            ident=data["ident"],
-            source=data["source"],
-            duration=data.get("duration", 180),
-            title=data.get("title"),
-            artist=data.get("artist"),
-            album=data.get("album", "Unknown"),
-            performer=data["performer"],
-            collab_mode=data.get("collab_mode"),
+            ident=data.ident,
+            source=data.source,
+            duration=int(data.duration),
+            title=data.title,
+            artist=data.artist,
+            album=data.album,
+            performer=data.performer,
+            collab_mode=data.collab_mode,
             incomplete_data=True,
         )
 
@@ -724,7 +726,7 @@ class Server:
                 return None
 
         logger.debug(f"Appending {entry} to queue in room {room.sid}")
-        entry.uid = data.get("uid")
+        entry.uid = data.uid
 
         await self.append_to_queue(room, entry, sid)
         return str(entry.uuid)
